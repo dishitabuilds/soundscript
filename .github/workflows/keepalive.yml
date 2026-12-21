@@ -19,16 +19,124 @@ jobs:
     env:
       API_URL: https://soundscript-api-55nk.onrender.com
       SUPABASE_PROJECT_REF: bdkqxnavmwxyvxftjhuy
+      SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
 
     steps:
       - name: Verify the database answers
         run: |
-          # Allow for a Render cold start and transient database errors.
-          if ! curl --fail-with-body --silent --show-error --max-time 80 \
-              --retry 2 --retry-delay 10 --output response.json \
-              "$API_URL/api/keepalive" ||
-              ! jq -e '.ok == true and .db == true' response.json > /dev/null; then
-            echo "::error::The database check failed. Check the API and Supabase project status: https://supabase.com/dashboard/project/${SUPABASE_PROJECT_REF}"
+          set -euo pipefail
+
+          api_ok=false
+          api_code="000"
+
+          # Allow for a Render cold start and transient 5xx/network errors.
+          # Do not keep hammering an edge 429: Render's Cloudflare edge can rate-limit
+          # shared GitHub Actions Azure runner IPs before reaching the Node app.
+          for attempt in 1 2 3; do
+            rm -f api-headers.txt api-response.json
+            if api_code=$(curl -sS --max-time 80 \
+                -A "SoundScript-Keepalive/1.0" \
+                -H "Accept: application/json" \
+                -D api-headers.txt \
+                -o api-response.json \
+                -w '%{http_code}' \
+                "$API_URL/api/keepalive"); then
+              :
+            else
+              api_code="000"
+            fi
+
+            echo "API /api/keepalive attempt $attempt -> HTTP $api_code"
+
+            if [ "$api_code" = "200" ] && jq -e '.ok == true and .db == true' api-response.json > /dev/null 2>&1; then
+              api_ok=true
+              break
+            fi
+
+            if [ "$api_code" = "429" ]; then
+              echo "API edge headers:"
+              grep -iE '^(server|cf-ray|retry-after|x-render-origin-server|content-type):' api-headers.txt || true
+              echo "API edge body (truncated):"
+              head -c 500 api-response.json 2>/dev/null || true
+              echo
+              break
+            fi
+
+            if [ "$attempt" -lt 3 ]; then
+              sleep 10
+            fi
+          done
+
+          if [ "$api_ok" = true ]; then
+            echo "The production database answered through the API."
+            cat api-response.json
+            echo
+            exit 0
+          fi
+
+          if [ "$api_code" != "429" ]; then
+            echo "API response headers:"
+            cat api-headers.txt 2>/dev/null || true
+            echo "API response body:"
+            head -c 1000 api-response.json 2>/dev/null || true
+            echo
+            echo "::error::The database check failed (HTTP $api_code). Check the API and Supabase project status: https://supabase.com/dashboard/project/${SUPABASE_PROJECT_REF}"
             exit 1
           fi
-          echo "The production database answered."
+
+          # Render's edge throttled this shared runner IP before the request reached Node/Supabase.
+          # Fall back to the same PostgREST read + Auth health check directly against Supabase so
+          # Supabase still receives real activity and any genuine database outage still fails loudly.
+          if [ -z "$SUPABASE_ANON_KEY" ]; then
+            echo "::error::Render edge returned HTTP 429 and secrets.SUPABASE_ANON_KEY is not set for direct Supabase verification."
+            exit 1
+          fi
+
+          sb_code="000"
+          auth_code="000"
+          for attempt in 1 2; do
+            rm -f sb-response.json sb-auth.json
+            if sb_code=$(curl -sS --max-time 30 \
+                -A "SoundScript-Keepalive/1.0" \
+                -H "Accept: application/json" \
+                -H "apikey: $SUPABASE_ANON_KEY" \
+                -H "Authorization: Bearer $SUPABASE_ANON_KEY" \
+                -o sb-response.json \
+                -w '%{http_code}' \
+                "https://${SUPABASE_PROJECT_REF}.supabase.co/rest/v1/documents?select=id&limit=1"); then
+              :
+            else
+              sb_code="000"
+            fi
+
+            if auth_code=$(curl -sS --max-time 30 \
+                -A "SoundScript-Keepalive/1.0" \
+                -H "Accept: application/json" \
+                -H "apikey: $SUPABASE_ANON_KEY" \
+                -o sb-auth.json \
+                -w '%{http_code}' \
+                "https://${SUPABASE_PROJECT_REF}.supabase.co/auth/v1/health"); then
+              :
+            else
+              auth_code="000"
+            fi
+
+            echo "Direct Supabase fallback attempt $attempt -> PostgREST HTTP $sb_code, Auth health HTTP $auth_code"
+            if [ "$sb_code" = "200" ] && [ "$auth_code" = "200" ]; then
+              echo "::notice::Render edge returned HTTP 429 to this GitHub Actions runner; verified Supabase PostgREST and Auth directly (HTTP 200)."
+              exit 0
+            fi
+
+            if [ "$attempt" -lt 2 ]; then
+              sleep 5
+            fi
+          done
+
+          echo "Supabase PostgREST response:"
+          head -c 1000 sb-response.json 2>/dev/null || true
+          echo
+          echo "Supabase Auth health response:"
+          head -c 1000 sb-auth.json 2>/dev/null || true
+          echo
+          echo "::error::Direct Supabase check failed after Render edge HTTP 429 (PostgREST HTTP $sb_code, Auth HTTP $auth_code). Check Supabase project status: https://supabase.com/dashboard/project/${SUPABASE_PROJECT_REF}"
+          exit 1

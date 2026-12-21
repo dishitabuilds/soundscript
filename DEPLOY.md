@@ -99,9 +99,13 @@ browser will get a CORS error. With the default names, there is nothing to do.
 - **Database activity.** [Production database check](.github/workflows/keepalive.yml)
   makes four database reads per day through the live API to reduce Supabase
   inactivity pauses. It lets Render sleep between checks to preserve shared
-  free instance hours. GitHub can disable scheduled workflows after 60 days of
-  inactivity in a public repository. If a check fails, verify both services
-  and resume Supabase from its dashboard if it was paused.
+  free instance hours. Because Render's edge can rate-limit shared GitHub
+  Actions runner IPs (`HTTP 429`) before requests reach the API, set the
+  `SUPABASE_ANON_KEY` GitHub Actions repository secret so the workflow can fall
+  back to querying Supabase PostgREST and Auth directly when `429` occurs.
+  GitHub can disable scheduled workflows after 60 days of inactivity in a
+  public repository. If a check fails, verify both services and resume Supabase
+  from its dashboard if it was paused.
 - **In-process synthesis.** By default the API synthesises in-process
   (`INLINE_PROCESSING` unset). Work in flight is lost if the free instance
   sleeps or restarts mid-job; `POST /api/documents/:id/process` requeues it. For
